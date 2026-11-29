@@ -1,0 +1,7 @@
+[mysql]
+host = "https://share.streamlit.io/user/rahulkumar15012007"
+port = 3306
+user = "root"
+password = "2025"
+database = "gbb_data_warehouse"
+table = "gbb_data_warehouse"
