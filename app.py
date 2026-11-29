@@ -1,15 +1,22 @@
 """GBB Data Warehouse Management System (MKT322 - CA2)
-Streamlit + MySQL CRUD on the CA1 table  gbb_data_warehouse
-(Date, VchType, Party, Product, Qty, Rate, Amount, Month, Description).  Single-file app."""
+Self-contained Streamlit app: data lives in a local SQLite file (gbb_data.db).
+On first run the table is filled from gbb_data_warehouse.csv (placed next to app.py).
+Columns: Date, VchType, Party, Product, Qty, Rate, Amount, Month, Description."""
+import sqlite3
 import traceback
 from datetime import date, datetime, timedelta
+from pathlib import Path
 import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
-import mysql.connector
 
 st.set_page_config(page_title="GBB Data Warehouse Management System", page_icon="🛒", layout="wide")
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_FILE = BASE_DIR / "gbb_data.db"                 # the database (created automatically)
+SEED_CSV = BASE_DIR / "gbb_data_warehouse.csv"     # starting dataset, loaded only when the table is empty
+TABLE = "gbb_data_warehouse"
 
 # ======================================================================
 # 0. THEME (colours + global CSS)
@@ -78,7 +85,8 @@ div[data-testid="stDataFrame"]{border:1px solid #e5e9f2;border-radius:12px;overf
 VCH_TYPES = ["Sales", "Sales Return", "Purchase", "Purchase Return", "Payment", "Receipt"]
 PRODUCT_TYPES = ["Sales", "Sales Return", "Purchase", "Purchase Return"]   # need product + qty
 COLS = ["Date", "VchType", "Party", "Product", "Qty", "Rate", "Amount", "Month"]
-# Date / Month are TEXT columns in MySQL, so the app detects how they are written and copies that style.
+ALL_COLS = COLS + ["Description"]
+# Date / Month are TEXT columns, so the app detects how they are written and copies that style.
 DATE_FORMATS = ["%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%b-%Y", "%d-%b-%y", "%d-%m-%y", "%d/%m/%y",
                 "%d %b %Y", "%d-%B-%Y", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%m/%d/%Y"]
 MONTH_FORMATS = ["%B", "%b", "%b-%Y", "%B-%Y", "%b %Y", "%B %Y", "%Y-%m", "%b-%y", "%B %y",
@@ -86,34 +94,24 @@ MONTH_FORMATS = ["%B", "%b", "%b-%Y", "%B-%Y", "%b %Y", "%B %Y", "%Y-%m", "%b-%y
 
 
 # ======================================================================
-# 2. DATABASE LAYER
+# 2. DATABASE LAYER (SQLite - built into Python, nothing to install)
 # ======================================================================
-def cfg() -> dict:
-    return dict(st.secrets["mysql"])
-
-
 def table() -> str:
-    c = cfg()
-    return c.get("table") or c["database"]
+    return TABLE
 
 
 def get_conn():
-    c = cfg()
-    # str() so an unquoted value in secrets.toml (e.g. password = 2025) still works;
-    # use_pure avoids problems with the C extension on very new Python versions.
-    kw = dict(host=str(c["host"]), port=int(c.get("port", 3306)), user=str(c["user"]),
-              password=str(c["password"]), database=str(c["database"]), use_pure=True)
-    if c.get("ssl_ca"):
-        kw["ssl_ca"] = c["ssl_ca"]
-    return mysql.connector.connect(**kw)
+    conn = sqlite3.connect(str(DB_FILE), timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def run_query(sql, params=None):
     conn = get_conn()
     try:
-        cur = conn.cursor(dictionary=True)
+        cur = conn.cursor()
         cur.execute(sql, params or ())
-        return cur.fetchall()
+        return [dict(r) for r in cur.fetchall()]
     finally:
         conn.close()
 
@@ -132,33 +130,53 @@ def run_execute(sql, params=None):
         conn.close()
 
 
-@st.cache_resource(show_spinner="Connecting to MySQL…")
-def init_db() -> str:
-    """Checks the table, adds the Description column if missing and makes sure the table has a
-    primary key (needed for UPDATE / DELETE). Returns the primary-key column name."""
-    t, c = table(), cfg()
-    cols = run_query("SELECT COLUMN_NAME AS col FROM information_schema.COLUMNS "
-                     "WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s", (c["database"], t))
-    have = {r["col"].lower() for r in cols}
-    if not have:
-        raise RuntimeError(f"Table `{t}` not found in database `{c['database']}`.")
-    missing = [x for x in COLS if x.lower() not in have]
+def import_df(df, replace=False):
+    """Insert a dataframe (CSV content) into the table. replace=True wipes existing rows first."""
+    canon = {x.lower(): x for x in ALL_COLS}
+    df = df.rename(columns={c: canon[str(c).strip().lower()] for c in df.columns if str(c).strip().lower() in canon})
+    missing = [c for c in COLS if c not in df.columns]
     if missing:
-        raise RuntimeError(f"Table `{t}` is missing column(s): {', '.join(missing)}")
-    if "description" not in have:
-        run_execute(f"ALTER TABLE `{t}` ADD COLUMN `Description` VARCHAR(500) NULL")
-    pk = run_query(f"SHOW KEYS FROM `{t}` WHERE Key_name='PRIMARY'")
-    if pk:
-        return pk[0]["Column_name"]
-    run_execute(f"ALTER TABLE `{t}` ADD COLUMN `row_id` INT NOT NULL AUTO_INCREMENT PRIMARY KEY FIRST")
+        raise ValueError(f"CSV is missing column(s): {', '.join(missing)}")
+    if "Description" not in df.columns:
+        df["Description"] = None
+    df = df[ALL_COLS].copy()
+    for c in ["Qty", "Rate", "Amount"]:
+        df[c] = pd.to_numeric(df[c].astype(str).str.replace(",", "", regex=False), errors="coerce")
+    df = df.astype(object).where(df.notna(), None)
+    rows = list(df.itertuples(index=False, name=None))
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        if replace:
+            cur.execute(f"DELETE FROM `{TABLE}`")
+        cur.executemany(f"INSERT INTO `{TABLE}` (`Date`,`VchType`,`Party`,`Product`,`Qty`,`Rate`,`Amount`,"
+                        "`Month`,`Description`) VALUES (?,?,?,?,?,?,?,?,?)", rows)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return len(rows)
+
+
+@st.cache_resource(show_spinner="Opening database…")
+def init_db() -> str:
+    """Creates the table if needed and fills it from gbb_data_warehouse.csv when it is empty.
+    Returns the primary-key column name."""
+    run_execute(f"CREATE TABLE IF NOT EXISTS `{TABLE}` (row_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "Date TEXT, VchType TEXT, Party TEXT, Product TEXT, Qty REAL, Rate REAL, Amount REAL, "
+                "Month TEXT, Description TEXT)")
+    n = run_query(f"SELECT COUNT(*) AS n FROM `{TABLE}`")[0]["n"]
+    if n == 0 and SEED_CSV.exists():
+        import_df(pd.read_csv(SEED_CSV, dtype=str, encoding="utf-8-sig"))
     return "row_id"
 
 
 @st.cache_data(ttl=600, show_spinner=False)
 def detect_formats():
-    """Figure out how Date and Month text is written in the table (can be overridden in secrets)."""
-    c = cfg()
-    rows = run_query(f"SELECT `Date` AS d, `Month` AS m FROM `{table()}` WHERE `Date` IS NOT NULL LIMIT 300")
+    """Figure out how Date and Month text is written in the table."""
+    rows = run_query(f"SELECT `Date` AS d, `Month` AS m FROM `{TABLE}` WHERE `Date` IS NOT NULL LIMIT 300")
 
     def parse(s, f):
         try:
@@ -166,31 +184,28 @@ def detect_formats():
         except ValueError:
             return None
 
-    date_fmt = c.get("date_format")
-    if not date_fmt:
-        score = {f: sum(parse(r["d"], f) is not None for r in rows) for f in DATE_FORMATS}
-        date_fmt = max(DATE_FORMATS, key=lambda f: score[f]) if any(score.values()) else "%d-%m-%Y"
-    month_fmt = c.get("month_format")
-    if not month_fmt:
-        def hits(f):
-            n = 0
-            for r in rows:
-                d = parse(r["d"], date_fmt)
-                if d and r["m"] is not None and d.strftime(f) == str(r["m"]).strip():
-                    n += 1
-            return n
-        score = {f: hits(f) for f in MONTH_FORMATS}
-        month_fmt = max(MONTH_FORMATS, key=lambda f: score[f]) if any(score.values()) else "%b-%Y"
+    score = {f: sum(parse(r["d"], f) is not None for r in rows) for f in DATE_FORMATS}
+    date_fmt = max(DATE_FORMATS, key=lambda f: score[f]) if any(score.values()) else "%d-%m-%Y"
+
+    def hits(f):
+        n = 0
+        for r in rows:
+            d = parse(r["d"], date_fmt)
+            if d and r["m"] is not None and d.strftime(f) == str(r["m"]).strip():
+                n += 1
+        return n
+    score = {f: hits(f) for f in MONTH_FORMATS}
+    month_fmt = max(MONTH_FORMATS, key=lambda f: score[f]) if any(score.values()) else "%b-%Y"
     return date_fmt, month_fmt
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def load_data(pk: str, date_fmt: str) -> pd.DataFrame:
     """Whole table as a dataframe. Cache is cleared after every write => changes show instantly."""
-    d = pd.DataFrame(run_query(f"SELECT * FROM `{table()}`"))
-    canon = {x.lower(): x for x in COLS + [pk, "Description"]}
+    d = pd.DataFrame(run_query(f"SELECT * FROM `{TABLE}`"))
+    canon = {x.lower(): x for x in ALL_COLS + [pk]}
     if d.empty:
-        d = pd.DataFrame(columns=[pk] + COLS + ["Description"])
+        d = pd.DataFrame(columns=[pk] + ALL_COLS)
     d.columns = [canon.get(x.lower(), x) for x in d.columns]
     if "Description" not in d.columns:
         d["Description"] = None
@@ -207,30 +222,27 @@ def load_data(pk: str, date_fmt: str) -> pd.DataFrame:
 
 
 def save_row(row_id, v, date_fmt, month_fmt):
-    """INSERT (row_id=None) or UPDATE a row. Month text is derived from the date."""
+    """UPDATE a single row (or INSERT when row_id is None). Month text is derived from the date."""
     args = (v["date"].strftime(date_fmt), v["type"], v["party"], v["product"],
-            v["qty"], None if v["rate"] is None else f"{v['rate']:.2f}", v["amount"],
-            v["date"].strftime(month_fmt))
-    t = table()
+            v["qty"], v["rate"], v["amount"], v["date"].strftime(month_fmt), v.get("desc"))
     if row_id is None:
-        run_execute(f"INSERT INTO `{t}` (`Date`,`VchType`,`Party`,`Product`,`Qty`,`Rate`,`Amount`,`Month`) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", args)
+        run_execute(f"INSERT INTO `{TABLE}` (`Date`,`VchType`,`Party`,`Product`,`Qty`,`Rate`,`Amount`,`Month`,"
+                    "`Description`) VALUES (?,?,?,?,?,?,?,?,?)", args)
     else:
-        run_execute(f"UPDATE `{t}` SET `Date`=%s,`VchType`=%s,`Party`=%s,`Product`=%s,`Qty`=%s,"
-                    f"`Rate`=%s,`Amount`=%s,`Month`=%s WHERE `{PK}`=%s", args + (row_id,))
+        run_execute(f"UPDATE `{TABLE}` SET `Date`=?,`VchType`=?,`Party`=?,`Product`=?,`Qty`=?,"
+                    f"`Rate`=?,`Amount`=?,`Month`=?,`Description`=? WHERE `{PK}`=?", args + (row_id,))
 
 
 def save_voucher(v, lines, date_fmt, month_fmt):
     """Insert one row per product line (or one row for Payment/Receipt) in a single transaction."""
     d_txt, m_txt = v["date"].strftime(date_fmt), v["date"].strftime(month_fmt)
-    rows = [(d_txt, v["type"], v["party"], l["product"], l["qty"],
-             None if l["rate"] is None else f"{l['rate']:.2f}", l["amount"], m_txt, v["desc"] or None)
+    rows = [(d_txt, v["type"], v["party"], l["product"], l["qty"], l["rate"], l["amount"], m_txt, v["desc"] or None)
             for l in lines]
     conn = get_conn()
     try:
         cur = conn.cursor()
-        cur.executemany(f"INSERT INTO `{table()}` (`Date`,`VchType`,`Party`,`Product`,`Qty`,`Rate`,`Amount`,"
-                        "`Month`,`Description`) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)", rows)
+        cur.executemany(f"INSERT INTO `{TABLE}` (`Date`,`VchType`,`Party`,`Product`,`Qty`,`Rate`,`Amount`,"
+                        "`Month`,`Description`) VALUES (?,?,?,?,?,?,?,?,?)", rows)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -250,10 +262,11 @@ def flash(msg):
 def safe(action, ok_msg):
     try:
         action()
-    except (ValueError, mysql.connector.Error) as e:
+    except (ValueError, sqlite3.Error) as e:
         st.error(f"Database error: {e}")
     else:
         load_data.clear()           # drop cached copy so the new data is read
+        detect_formats.clear()
         flash(ok_msg)
 
 
@@ -294,9 +307,10 @@ def voucher_form(key, parties, products, rec=None):
     rate = c8.number_input("Rate (₹)", min_value=0.0, value=float(rec.get("rate") or 0), step=1.0, key=f"{key}rt")
     amount = c9.number_input("Amount (₹) – 0 = auto Qty×Rate", min_value=0.0,
                              value=float(rec.get("amount") or 0), step=1.0, key=f"{key}a")
+    desc = st.text_area("Description / Narration", value=rec.get("desc") or "", max_chars=500, height=68, key=f"{key}ds")
     return dict(date=vdate, type=vtype, party=(party_new.strip() or party_sel),
                 product=(prod_new.strip() or (None if prod_sel == "(none)" else prod_sel)),
-                qty=qty, rate=rate, amount=amount)
+                qty=qty, rate=rate, amount=amount, desc=desc.strip() or None)
 
 
 def build_payload(f):
@@ -730,8 +744,7 @@ try:
     DATE_FMT, MONTH_FMT = detect_formats()
     data = load_data(PK, DATE_FMT)
 except Exception as e:
-    st.error(f"Cannot connect to / read MySQL - {type(e).__name__}: {e!r}")
-    st.info("Check `.streamlit/secrets.toml` (local) or the Secrets panel (Streamlit Cloud).")
+    st.error(f"Cannot open the database - {type(e).__name__}: {e!r}")
     with st.expander("Technical details (send this if you need help)"):
         st.code(traceback.format_exc())
     st.stop()
@@ -740,7 +753,8 @@ parties = sorted(p for p in data["Party"].dropna().astype(str).unique() if p.str
 products = sorted(p for p in data["Product"].dropna().astype(str).unique() if p.strip())
 
 st.sidebar.title("🛒 GBB Data Warehouse Manager")
-page = st.sidebar.radio("Navigate", ["📊 Analytics Dashboard", "👁️ View Records", "➕ Add Record", "✏️ Update Record", "🗑️ Delete Record"])
+page = st.sidebar.radio("Navigate", ["📊 Analytics Dashboard", "👁️ View Records", "➕ Add Record", "✏️ Update Record",
+                                     "🗑️ Delete Record", "💾 Backup & Restore"])
 if st.sidebar.button("🔄 Refresh data"):
     load_data.clear()
     st.rerun()
@@ -750,10 +764,13 @@ st.sidebar.caption(f"Date text format: `{DATE_FMT}` • Month: `{MONTH_FMT}`")
 st.markdown("""<div class="topbar"><div>
 <div class="brand">GBB Data Warehouse</div>
 <div class="tag">Turning every voucher into a decision: track sales momentum, stock cover, receivables and margins from one live source of truth.</div>
-</div><div class="chip">📡 Live from MySQL</div></div>""", unsafe_allow_html=True)
+</div><div class="chip">🗄️ Built-in database</div></div>""", unsafe_allow_html=True)
 
 if "flash" in st.session_state:
     st.success(st.session_state.pop("flash"))
+if data.empty and page != "💾 Backup & Restore":
+    st.info("The database is empty. Add `gbb_data_warehouse.csv` next to app.py, or open "
+            "**💾 Backup & Restore** and upload your CSV once.")
 
 # =====================================================================
 if page == "📊 Analytics Dashboard":
@@ -914,7 +931,7 @@ elif page == "✏️ Update Record":
         rec = dict(date=r["_dt"].date() if pd.notna(r["_dt"]) else date.today(), type=r["VchType"],
                    party=r["Party"], product=nice(r["Product"]),
                    qty=0 if pd.isna(r["Qty"]) else r["Qty"], rate=0 if pd.isna(r["Rate"]) else r["Rate"],
-                   amount=0 if pd.isna(r["Amount"]) else abs(r["Amount"]))
+                   amount=0 if pd.isna(r["Amount"]) else abs(r["Amount"]), desc=nice(r["Description"]))
         with st.form(f"upd_{rid}"):
             vals = voucher_form(f"u{rid}", parties, products, rec)
             if st.form_submit_button("Save changes", type="primary"):
@@ -922,7 +939,7 @@ elif page == "✏️ Update Record":
                 if payload:
                     safe(lambda: save_row(rid, payload, DATE_FMT, MONTH_FMT), f"Record #{rid} updated ✅")
 
-else:
+elif page == "🗑️ Delete Record":
     st.title("🗑️ Delete Record")
     r = pick_record(data, "del")
     if r is not None:
@@ -930,4 +947,29 @@ else:
         st.json({k: str(v) for k, v in r.drop("_dt").items()})
         sure = st.checkbox("I confirm I want to permanently delete this record")
         if st.button("Delete record", type="primary", disabled=not sure):
-            safe(lambda: run_execute(f"DELETE FROM `{table()}` WHERE `{PK}`=%s", (rid,)), f"Record #{rid} deleted 🗑️")
+            safe(lambda: run_execute(f"DELETE FROM `{TABLE}` WHERE `{PK}`=?", (rid,)), f"Record #{rid} deleted 🗑️")
+
+else:
+    st.title("💾 Backup & Restore")
+    st.caption("All changes you make are stored in the built-in database file. Download a backup regularly: "
+               "on free hosting the file can reset when the app restarts or is redeployed.")
+    section("Download backup", "Full table including Description")
+    full = data[ALL_COLS] if len(data) else pd.DataFrame(columns=ALL_COLS)
+    st.download_button("⬇️ Download gbb_data_warehouse.csv", full.to_csv(index=False),
+                       "gbb_data_warehouse.csv", "text/csv", type="primary")
+    section("Restore / import from CSV", "Columns needed: Date, VchType, Party, Product, Qty, Rate, Amount, Month")
+    up = st.file_uploader("Choose a CSV file", type=["csv"], key="restore_file")
+    mode_replace = st.radio("What should happen to the existing rows?",
+                            ["Replace all existing rows with this file", "Keep existing rows and add this file's rows"],
+                            key="restore_mode")
+    replace = mode_replace.startswith("Replace")
+    sure = st.checkbox("I understand this changes the database", key="restore_sure")
+    if st.button("Import CSV", type="primary", disabled=(up is None or not sure)):
+        try:
+            n = import_df(pd.read_csv(up, dtype=str, encoding="utf-8-sig"), replace=replace)
+        except Exception as e:
+            st.error(f"Import failed: {e}")
+        else:
+            load_data.clear()
+            detect_formats.clear()
+            flash(f"Imported {n:,} row(s) ✅")
