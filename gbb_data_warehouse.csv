@@ -519,3 +519,4 @@ Date,VchType,Party,Product,Qty,Rate,Amount,Month,Description
 20-11-2026,Receipt,KISAN SEWA KENDRA,,,,20000.00,Nov-2026,Received by UPI
 20-11-2026,Payment,UPL LIMITED,,,,60000.00,Nov-2026,Paid by bank transfer
 21-11-2026,Sales,BALAJI AGRO MART,Tricyclazole 75% WP 120g,12,270.84,3250.08,Nov-2026,Invoice INV-309
+30-11-2026,Sales,ADITYA AGRO CROP CARE,Neem Oil 1L,10,150,1500,Nov-2026,Invoice INV-310
